@@ -1,0 +1,194 @@
+-- Freecam module
+local Freecam = {}
+
+do
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local UserInputService = game:GetService("UserInputService")
+    local Workspace = game:GetService("Workspace")
+    local StarterGui = game:GetService("StarterGui")
+    local ContextActionService = game:GetService("ContextActionService")
+
+    local LocalPlayer = Players.LocalPlayer
+    if not LocalPlayer then
+        Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+        LocalPlayer = Players.LocalPlayer
+    end
+
+    local Camera = Workspace.CurrentCamera
+    Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+        if Workspace.CurrentCamera then
+            Camera = Workspace.CurrentCamera
+        end
+    end)
+
+    -- Freecam settings
+    local PITCH_LIMIT = math.rad(90)
+    local NAV_GAIN = Vector3.new(64,64,64)
+    local PAN_GAIN = Vector2.new(6,8)
+    local FOV_GAIN = 300
+
+    local VEL_STIFFNESS = 1.5
+    local PAN_STIFFNESS = 1.0
+    local FOV_STIFFNESS = 4.0
+
+    -- Spring helper
+    local Spring = {}
+    Spring.__index = Spring
+    function Spring.new(freq, pos)
+        local self = setmetatable({}, Spring)
+        self.f = freq
+        self.p = pos
+        self.v = pos*0
+        return self
+    end
+    function Spring:Update(dt, goal)
+        local f = self.f*2*math.pi
+        local offset = goal - self.p
+        local decay = math.exp(-f*dt)
+        local p1 = goal + (self.v*dt - offset*(f*dt + 1))*decay
+        local v1 = (f*dt*(offset*f - self.v) + self.v)*decay
+        self.p = p1
+        self.v = v1
+        return p1
+    end
+    function Spring:Reset(pos)
+        self.p = pos
+        self.v = pos*0
+    end
+
+    -- Camera state
+    local cameraPos = Vector3.new()
+    local cameraRot = Vector2.new()
+    local cameraFov = 70
+    local velSpring = Spring.new(VEL_STIFFNESS, Vector3.new())
+    local panSpring = Spring.new(PAN_STIFFNESS, Vector2.new())
+    local fovSpring = Spring.new(FOV_STIFFNESS, cameraFov)
+
+    local enabled = false
+
+    -- Player state (UI, mouse, camera)
+    local PlayerState = {}
+    local savedState = {}
+    function PlayerState.Push()
+        savedState.CoreGuiEnabled = {}
+        for _, gui in pairs({"Backpack","Chat","Health","PlayerList"}) do
+            savedState.CoreGuiEnabled[gui] = StarterGui:GetCoreGuiEnabled(Enum.CoreGuiType[gui])
+            StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType[gui], false)
+        end
+        savedState.MouseBehavior = UserInputService.MouseBehavior
+        savedState.MouseIconEnabled = UserInputService.MouseIconEnabled
+        UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        UserInputService.MouseIconEnabled = false
+
+        savedState.CameraType = Camera.CameraType
+        savedState.CameraCFrame = Camera.CFrame
+        savedState.CameraFov = Camera.FieldOfView
+        Camera.CameraType = Enum.CameraType.Custom
+    end
+
+    function PlayerState.Pop()
+        for gui, state in pairs(savedState.CoreGuiEnabled or {}) do
+            StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType[gui], state)
+        end
+        UserInputService.MouseBehavior = savedState.MouseBehavior or Enum.MouseBehavior.Default
+        UserInputService.MouseIconEnabled = savedState.MouseIconEnabled or true
+        if Camera then
+            Camera.CameraType = savedState.CameraType or Enum.CameraType.Custom
+            Camera.CFrame = savedState.CameraCFrame or Camera.CFrame
+            Camera.FieldOfView = savedState.CameraFov or 70
+        end
+    end
+
+    -- Input handling
+    local Input = {}
+    Input.keyboard = {}
+    Input.mouseDelta = Vector2.new()
+    Input.mouseWheel = 0
+
+    function Input.Vel(dt)
+        local k = Input.keyboard
+        local move = Vector3.new(
+            (k.D or 0)-(k.A or 0),
+            (k.E or 0)-(k.Q or 0),
+            (k.S or 0)-(k.W or 0)
+        )
+        return move * NAV_GAIN
+    end
+
+    function Input.Pan(dt)
+        local delta = Input.mouseDelta
+        Input.mouseDelta = Vector2.new()
+        return delta * PAN_GAIN
+    end
+
+    function Input.Fov(dt)
+        local val = Input.mouseWheel
+        Input.mouseWheel = 0
+        return val * FOV_GAIN
+    end
+
+    -- Step function
+    local function StepFreecam(dt)
+        if not Camera then return end
+        local vel = velSpring:Update(dt, Input.Vel(dt))
+        local pan = panSpring:Update(dt, Input.Pan(dt))
+        local fov = fovSpring:Update(dt, Input.Fov(dt))
+
+        cameraFov = math.clamp(cameraFov + fov*dt, 1, 120)
+        cameraRot = cameraRot + pan*dt
+        cameraRot = Vector2.new(math.clamp(cameraRot.X, -PITCH_LIMIT, PITCH_LIMIT), cameraRot.Y)
+
+        local cf = CFrame.new(cameraPos) * CFrame.fromOrientation(cameraRot.X, cameraRot.Y, 0) * CFrame.new(vel*dt)
+        cameraPos = cf.Position
+        Camera.CFrame = cf
+        Camera.Focus = cf*CFrame.new(0,0,-512)
+        Camera.FieldOfView = cameraFov
+    end
+
+    -- Enable/Disable
+    function Freecam:Enable()
+        if enabled then return end
+        if not Camera then Camera = Workspace.CurrentCamera end
+        cameraPos = Camera.CFrame.Position
+        local x,y,_ = Camera.CFrame:ToEulerAnglesYXZ()
+        cameraRot = Vector2.new(x,y)
+        cameraFov = Camera.FieldOfView
+
+        velSpring:Reset(Vector3.new())
+        panSpring:Reset(Vector2.new())
+        fovSpring:Reset(cameraFov)
+
+        PlayerState.Push()
+        RunService:BindToRenderStep("Freecam", Enum.RenderPriority.Camera.Value, StepFreecam)
+        enabled = true
+    end
+
+    function Freecam:Disable()
+        if not enabled then return end
+        pcall(function()
+            RunService:UnbindFromRenderStep("Freecam")
+        end)
+        PlayerState.Pop()
+        enabled = false
+    end
+
+    -- Optional: Shift+P toggle
+    local function CheckMacro()
+        if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) and UserInputService:IsKeyDown(Enum.KeyCode.P) then
+            if enabled then
+                Freecam:Disable()
+            else
+                Freecam:Enable()
+            end
+        end
+    end
+    UserInputService.InputBegan:Connect(function(input, processed)
+        if processed then return end
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            CheckMacro()
+        end
+    end)
+end
+
+return Freecam
